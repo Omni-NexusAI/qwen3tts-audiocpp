@@ -20,6 +20,10 @@ services:
     ports:
       - "127.0.0.1:${AUDIO_CPP_API_PORT:-8890}:8080"
       - "127.0.0.1:${AUDIO_CPP_STUDIO_PORT:-8891}:7860"
+      # Remote speech API: its own gated port (API key, speech routes only, off
+      # until switched on in Voice Studio). Published on this machine only unless
+      # AUDIO_CPP_REMOTE_BIND is set, e.g. 0.0.0.0 for the home network and Tailscale.
+      - "${AUDIO_CPP_REMOTE_BIND:-127.0.0.1}:${AUDIO_CPP_REMOTE_PORT:-8894}:8082"
     volumes:
       - audio-cpp-voice-library:/voices
     restart: "no"
