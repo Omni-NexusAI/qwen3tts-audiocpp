@@ -323,9 +323,9 @@ another take with a different seed, up to three, and sends the best one.
   `unavailable`).
 - **What it costs:** nothing is sent until a take is finished, so the phrase
   starts later. Measured on the 1.7B model over six short phrases: first sound
-  about 0.4 s without it; with it, 0.6 to 1.4 s at the median and 0.9 to 1.8 s
-  on average, because a third to a half of requests need a second or third
-  take.
+  about 0.3 s without it; with it, 0.5 to 1.1 s at the median and 0.7 to 1.5 s
+  on average (up to about 3 s), because a third to a half of requests need a
+  second or third take.
 - **What the response says:** `X-TTS-Take-Selection: applied`, `-Takes`,
   `-Picked`, `-Passed`, `-Similarity`, `-Pitch-Hz`, `-Elapsed-Ms`; `X-TTS-Seed`
   is the picked take's seed; `X-TTS-Streaming-Mode: buffered-take-selection`.
@@ -335,7 +335,7 @@ another take with a different seed, up to three, and sends the best one.
   derived from it, so a seeded request is reproducible.
 - **First use of a voice:** the first eligible request for a voice is delivered
   the normal way (`skipped-calibrating`) while its reference is measured in the
-  background (about one to two seconds, kept in memory only). `POST
+  background (about one second, kept in memory only). `POST
   /v1/voices/prepare` does that measurement up front.
 - **Limits:** it does not fix one-word phrases such as "Yes." reliably, and it
   does nothing about tone differences between full sentences.
