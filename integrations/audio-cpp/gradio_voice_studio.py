@@ -955,6 +955,21 @@ def build_app(initial_base_url: str, initial_library_dir: Path) -> gr.Blocks:
                         gpu_synthesis_utilization = gr.Number(label="Synthesis max GPU utilization (%)", value=95, precision=0, minimum=1, maximum=100)
                     gpu_guard_save_btn = gr.Button("Apply GPU guard settings", variant="secondary")
                     gpu_guard_status_md = gr.Markdown("", elem_classes=["small"])
+                with gr.Accordion("Remote access (other devices)", open=False):
+                    gr.Markdown(
+                        "Lets agents on **other devices** use this speech server through a separate port with an **API key**. "
+                        "Only speech routes are reachable there: voices cannot be created, changed or deleted remotely, and "
+                        "settings stay on this machine. Off by default. The port is published on this machine only until "
+                        "`AUDIO_CPP_REMOTE_BIND` is set in the compose environment."
+                    )
+                    remote_access_enabled = gr.Checkbox(label="Allow remote devices (API key required)", value=False)
+                    with gr.Row():
+                        remote_access_save_btn = gr.Button("Apply", variant="secondary")
+                        remote_access_key_btn = gr.Button("Generate a new key (replaces the old one)", variant="secondary")
+                    remote_access_key_out = gr.Textbox(
+                        label="New API key (shown once: copy it now)", value="", interactive=False, show_copy_button=True,
+                    )
+                    remote_access_status_md = gr.Markdown("", elem_classes=["small"])
 
         # Global log output
         with gr.Row():
@@ -3948,6 +3963,54 @@ if (typeof Alpine === 'undefined') {
                 text += f"\n\n{warning}"
             return text
 
+        def remote_access_status(document: Dict[str, Any], note: str = "") -> str:
+            status = document.get("remote_access") or {}
+            if status.get("active"):
+                headline = "Remote access is **on**."
+            elif status.get("enabled"):
+                headline = "Remote access is switched on but has **no key**, so every remote request is refused."
+            else:
+                headline = "Remote access is **off**: every remote request is refused."
+            key = f"Key set ({status.get('keySource')}, created {status.get('keyCreatedAt') or 'outside Voice Studio'})." if status.get("keySet") else "No key yet."
+            lines = [
+                headline,
+                key,
+                f"Clients use `http://<this machine's address>:<published remote port>/v1` and send the key as their API key "
+                f"(container port {status.get('containerPort')}).",
+                f"Refused key attempts since the server started: {status.get('failedAttempts', 0)}.",
+            ]
+            if note:
+                lines.insert(0, note)
+            return "  \n".join(lines)
+
+        def load_remote_access(base_url: str):
+            try:
+                response = httpx.get(f"{base_url.rstrip('/')}/control/remote-access", timeout=10.0)
+                response.raise_for_status()
+                document = response.json()
+                return gr.update(value=bool((document.get("remote_access") or {}).get("enabled"))), remote_access_status(document)
+            except Exception as exc:
+                return gr.update(), f"Could not load remote access settings: `{exc}`"
+
+        def update_remote_access(base_url: str, payload: Dict[str, Any]):
+            try:
+                response = httpx.post(f"{base_url.rstrip('/')}/control/remote-access", json=payload, timeout=10.0)
+                if response.status_code != 200:
+                    raise gr.Error(str(response.json().get("detail", response.text)))
+                document = response.json()
+                note = "A new key was created. Copy it now; only its hash is stored." if document.get("key") else "Saved."
+                return document.get("key") or "", remote_access_status(document, note)
+            except gr.Error:
+                raise
+            except Exception as exc:
+                raise gr.Error(f"Could not save remote access settings: {exc}")
+
+        def save_remote_access(base_url: str, enabled: bool):
+            return update_remote_access(base_url, {"enabled": bool(enabled)})
+
+        def generate_remote_access_key(base_url: str):
+            return update_remote_access(base_url, {"generate_key": True})
+
         def load_gpu_guard_settings(base_url: str):
             try:
                 response = httpx.get(f"{base_url.rstrip('/')}/control/gpu-guard", timeout=10.0)
@@ -4776,6 +4839,17 @@ if (typeof Alpine === 'undefined') {
         )
         export_tuning_btn.click(fn=export_tuning_json, inputs=[base_url_in], outputs=[tuning_json])
         import_tuning_btn.click(fn=import_tuning_json, inputs=[base_url_in, tuning_json], outputs=[tuning_profile_status])
+        demo.load(fn=load_remote_access, inputs=[base_url_in], outputs=[remote_access_enabled, remote_access_status_md])
+        remote_access_save_btn.click(
+            fn=save_remote_access,
+            inputs=[base_url_in, remote_access_enabled],
+            outputs=[remote_access_key_out, remote_access_status_md],
+        )
+        remote_access_key_btn.click(
+            fn=generate_remote_access_key,
+            inputs=[base_url_in],
+            outputs=[remote_access_key_out, remote_access_status_md],
+        )
         gpu_guard_save_btn.click(
             fn=save_gpu_guard_settings,
             inputs=[

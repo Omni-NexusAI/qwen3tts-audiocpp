@@ -31,8 +31,9 @@ Realtime integration test page. Only one model is loaded on the GPU at a time.
 - Exercise microphone capture, browser VAD, cancellation, llama.cpp turn flow,
   continuous PCM playback, and echo-control diagnostics from the bundled test
   surfaces.
-- Use a loopback-only OpenAI-compatible speech API alongside model, voice,
-  profile, tuning, health, and lifecycle endpoints.
+- Use an OpenAI-compatible speech API alongside model, voice, profile, tuning,
+  health, and lifecycle endpoints. It is local-only by default; an optional
+  key-protected port lets agents on other devices use the speech routes.
 
 ## Is it a fit?
 
@@ -222,6 +223,7 @@ Useful endpoints include:
 | `POST /v1/audio/voice-clone` | Full-quality offline clone synthesis in all six formats |
 | `GET /v1/audio/outcomes/{id}` | Final result of one speech request, by its `X-TTS-Request-Id` |
 | `GET /control/status` | Model state, load timing, engine epoch, recent events, and GPU guard |
+| `GET`/`POST /control/remote-access` | Remote access switch and API key (local port only) |
 
 After replacing `PROFILE_ID` with a live clone ID and loading the selected
 model, this PowerShell request writes a complete full-quality WAV:
@@ -291,10 +293,45 @@ never include the transcript content.
 - Performance comparisons against other TTS backends depend on hardware and
   workload; this project does not promise a universal speedup.
 
+## Remote access (other devices)
+
+By default nothing outside this machine can reach the server. To let an agent
+on another device use it, the server has a second, gated port for the speech
+API only.
+
+1. In Voice Studio, open **Remote access (other devices)**, tick **Allow remote
+   devices** and press **Apply**. A key is created and shown once; only its
+   SHA-256 is stored (`/voices/remote_access.json`). The same is available on
+   the local port: `POST /control/remote-access` with `{"enabled": true}`,
+   `{"generate_key": true}` or `{"revoke_key": true}`. A key can also be supplied
+   as `AUDIO_CPP_REMOTE_API_KEY`; it still has to be switched on.
+2. Publish the port beyond this machine: set `AUDIO_CPP_REMOTE_BIND=0.0.0.0` in
+   the compose environment and recreate the container. That opens host port
+   `8894` (`AUDIO_CPP_REMOTE_PORT`) on the home network and on a Tailscale
+   address alike. A host firewall may also need an inbound rule for that port.
+3. Point the client at `http://<this machine's address>:8894/v1` and give it
+   the key as its API key (`Authorization: Bearer <key>`).
+
+The remote port answers 503 while remote access is off or has no key, 401
+without a valid key, and 403 for anything outside this list: `POST
+/v1/audio/speech`, `POST /v1/audio/voice-clone`, `GET /v1/audio/outcomes/{id}`,
+`GET /health`, `GET /control/status`, `GET /v1/models`, `GET
+/v1/backend/models`, `GET /v1/voices`, `GET /v1/voices/profiles`, `GET
+/v1/tuning/profiles`, `POST /v1/tuning/resolve`, `POST
+/v1/backend/models/switch`. Creating, changing, deleting or selecting voices,
+downloading a voice's reference audio, unloading, and every settings route stay
+on the local port, as does Voice Studio.
+
+The port speaks plain HTTP. Over Tailscale the traffic is encrypted by the
+tailnet; on an ordinary home network the key and the audio are not. Browser
+pages on other devices cannot call it directly (no CORS).
+
 ## Operations and rollback
 
 The container is intentionally separate from FasterQwen3TTS and Groxaxo. It
-binds only loopback ports `8890` and `8891`, uses the Compose project name
+publishes ports `8890` and `8891` on loopback only (and the optional remote
+port `8894`, also on loopback until `AUDIO_CPP_REMOTE_BIND` is set), uses the
+Compose project name
 `audio-cpp`, and stores user state in the named
 `speech-to-speech-audio-cpp-voice-library` volume.
 
