@@ -70,6 +70,15 @@ except ValueError as exc:
     raise RuntimeError("AUDIO_CPP_TALKER_PREFIX_CACHE_SLOTS must be an integer from 0 through 64") from exc
 if not 0 <= TALKER_PREFIX_CACHE_SLOTS <= 64:
     raise RuntimeError("AUDIO_CPP_TALKER_PREFIX_CACHE_SLOTS must be from 0 through 64")
+# How many prepared clone references the engine keeps.  The engine's own
+# default is one, so two alternating voices re-encode their reference on every
+# request (measured: about 0.45 s per second of reference, on the CPU).
+try:
+    VOICE_PROMPT_CACHE_SLOTS = int(os.environ.get("AUDIO_CPP_VOICE_PROMPT_CACHE_SLOTS", "4"))
+except ValueError as exc:
+    raise RuntimeError("AUDIO_CPP_VOICE_PROMPT_CACHE_SLOTS must be an integer from 1 through 16") from exc
+if not 1 <= VOICE_PROMPT_CACHE_SLOTS <= 16:
+    raise RuntimeError("AUDIO_CPP_VOICE_PROMPT_CACHE_SLOTS must be from 1 through 16")
 VOICE_LIBRARY_DIR = Path(os.environ.get("VOICE_LIBRARY_DIR", "/voices"))
 MIN_SYNTHESIS_FREE_MIB = 2048
 # The 0.6B reserve is derived from the observed 7,266 -> 1,636 MiB load delta
@@ -720,6 +729,9 @@ def _start_engine(model_id: str) -> None:
         # Retain the talker graph for native-streaming benchmarks.  This does
         # not change the BF16 checkpoint or permit a second resident model.
         "qwen3_tts.mem_saver": "false" if NATIVE_INCREMENTAL_PCM_ENABLED else "true",
+        # Prepared references are keyed by their exact audio and transcript,
+        # so a voice stays prepared while other voices speak in between.
+        "qwen3_tts.voice_prompt_cache_slots": str(VOICE_PROMPT_CACHE_SLOTS),
     }
     if NATIVE_INCREMENTAL_PCM_ENABLED and TALKER_PREFIX_CACHE_SLOTS > 0:
         # Sizes the engine's host-side clone prompt material cache.  The engine
@@ -741,6 +753,7 @@ def _start_engine(model_id: str) -> None:
         "child-start",
         model_id=model_id,
         memSaver=not NATIVE_INCREMENTAL_PCM_ENABLED,
+        voicePromptCacheSlots=VOICE_PROMPT_CACHE_SLOTS,
         talkerPrefixCacheSlots=TALKER_PREFIX_CACHE_SLOTS if NATIVE_INCREMENTAL_PCM_ENABLED else 0,
     )
 
@@ -900,6 +913,7 @@ async def health() -> dict[str, Any]:
                 "cuda_graphs_disabled": None,
                 "cuda_graphs_control_supported": False,
                 "cuda_graphs_mode": "engine-default-uncontrolled",
+                "voice_prompt_cache_slots": VOICE_PROMPT_CACHE_SLOTS,
                 "talker_prefix_cache_slots": TALKER_PREFIX_CACHE_SLOTS if NATIVE_INCREMENTAL_PCM_ENABLED else 0,
                 "talker_prefix_cache_state": (
                     "configured-experimental"
@@ -1075,7 +1089,9 @@ async def create_voice_profile(payload: dict[str, Any]) -> dict[str, Any]:
         payload = {**source, **payload, "ref_audio": source["ref_audio"]}
     profile_id = token_hex(6)
     _write_candidate_profile(profile_id, payload)
-    return _candidate_profile_response()
+    # The inventory alone does not say which voice was just created; a client
+    # that creates a voice through the API needs its id to speak with it.
+    return {**_candidate_profile_response(), "id": profile_id, "voice": f"clone:{profile_id}"}
 
 
 @app.patch("/v1/voices/profiles/{profile_id}")
@@ -1432,6 +1448,7 @@ async def backend_models() -> dict[str, Any]:
             "gpu_guard": dict(gpu_guard_settings),
             "mem_saver": not NATIVE_INCREMENTAL_PCM_ENABLED,
             "native_incremental_pcm": NATIVE_INCREMENTAL_PCM_ENABLED,
+            "voice_prompt_cache_slots": VOICE_PROMPT_CACHE_SLOTS,
             "talker_prefix_cache_slots": TALKER_PREFIX_CACHE_SLOTS if NATIVE_INCREMENTAL_PCM_ENABLED else 0,
             "talker_prefix_cache_state": (
                 "configured-experimental"
@@ -3307,6 +3324,76 @@ async def _native_clone_pcm_response(
             **_reference_headers(reference_stats, delivery_mode),
         },
     )
+
+
+PREPARE_VOICE_TEXT = "Ready."
+# Only what identifies the reference and decides which excerpt of it is used.
+PREPARE_VOICE_FIELDS = ("voice", "task_type", "ref_audio", "ref_text", "language", "tuning", "clone_snapshot")
+
+
+@app.post("/v1/voices/prepare")
+async def prepare_voice(request: Request) -> JSONResponse:
+    """Prepare one clone reference ahead of its first phrase.
+
+    The engine encodes a reference the first time a request uses it and keeps
+    the result in its voice prompt cache, keyed by the exact audio and
+    transcript.  This runs that first use now, as one very short private
+    utterance whose audio is discarded, so a client's setup period pays for
+    the encode instead of its first spoken phrase.  Send the same reference
+    fields, and the same ``tuning``, that the later speech requests will send.
+    """
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=422, detail="Prepare expects a JSON object.")
+    payload: dict[str, Any] = {key: body[key] for key in PREPARE_VOICE_FIELDS if key in body}
+    payload.update(input=PREPARE_VOICE_TEXT, response_format="pcm", stream=NATIVE_INCREMENTAL_PCM_ENABLED)
+    payload["_tuning_snapshot"] = _resolve_request_tuning(payload)
+    _apply_clone_profile(payload)
+    if not (payload.get("task_type") == "Base" or payload.get("ref_audio")):
+        raise HTTPException(
+            status_code=422,
+            detail="Prepare needs a clone voice, or a reference clip with its transcript.",
+        )
+    model_id = await _assert_synthesis_ready(payload)
+    started = time.monotonic()
+    byte_count = 0
+    if NATIVE_INCREMENTAL_PCM_ENABLED:
+        response: Any = await _native_clone_pcm_response(payload, model_id, request=request)
+        try:
+            async for chunk in response.body_iterator:
+                byte_count += len(chunk or b"")
+        finally:
+            await response._cleanup()
+    else:
+        async with generation_lock:
+            _revalidate_generation_admission(payload, model_id)
+            response = await _voice_clone_response(payload, request=request)
+        if response.status_code != 200:
+            return response
+        byte_count = len(response.body)
+    if byte_count == 0:
+        raise HTTPException(status_code=502, detail="Prepare produced no audio; the reference was not prepared.")
+    request_id = str(response.headers.get("X-TTS-Request-Id") or "")
+    outcome = REQUEST_OUTCOMES.get(request_id) or {}
+    result = {
+        "prepared": True,
+        "model": model_id,
+        "requestId": request_id or None,
+        # Time the engine spent building the reference: milliseconds when it
+        # was already prepared, seconds when this call had to encode it.
+        "promptMs": outcome.get("promptMs"),
+        "elapsedMs": round((time.monotonic() - started) * 1000, 1),
+        "voicePromptCacheSlots": VOICE_PROMPT_CACHE_SLOTS,
+        "referenceUsedSeconds": response.headers.get("X-TTS-Reference-Used-Seconds"),
+    }
+    _record_event(
+        "voice-prepared",
+        model_id=model_id,
+        promptMs=result["promptMs"],
+        elapsedMs=result["elapsedMs"],
+        voicePromptCacheSlots=VOICE_PROMPT_CACHE_SLOTS,
+    )
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
 async def _run_native_load_warmup(model_id: str) -> dict[str, Any]:

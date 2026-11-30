@@ -176,7 +176,20 @@ talker KV state between phrases: every request prefills its whole prompt in one
 batched pass and keeps generated speech state request-local.
 `qwen3_tts.talker_prefix_cache_slots` keeps its name but only sizes the
 host-side clone prompt material cache (zero by default, four in the
-native-development override). The engine reports where the time before the
+native-development override). The engine keeps four prepared
+references (`AUDIO_CPP_VOICE_PROMPT_CACHE_SLOTS`, 1 to 16; the engine's own
+default is one). A prepared reference is recognised by its exact audio and
+transcript, so a client must send the same clip bytes and the same transcript
+each time. Encoding a reference that is not prepared runs on the CPU and costs
+about 0.45 s per second of reference (measured: 2.2 s for 5 s, 4.9 s for 12 s,
+8.4 s for 18 s), so with one slot two alternating voices pay that on every
+request. `POST /v1/voices/prepare` takes the reference fields of a speech
+request (`voice`, or `ref_audio` with `ref_text`, plus `language` and `tuning`),
+speaks one short private utterance whose audio is discarded, and returns
+`{prepared, promptMs, elapsedMs, voicePromptCacheSlots, ...}`; use it in a setup
+period so the first spoken phrase is not the one that pays for the encode.
+A prepared reference stays in the engine's memory until another replaces it or
+the model is unloaded. The engine reports where the time before the
 first frame went (`prompt_rows`, `prompt_embed_ms`, `prompt_prefill_ms`,
 `prompt_import_ms`, `first_frame_ms`) in the `speech.generation` event and in
 `X-AudioCPP-*` headers on completed responses. The host-side text projection
