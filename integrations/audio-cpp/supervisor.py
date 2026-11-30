@@ -70,6 +70,15 @@ except ValueError as exc:
     raise RuntimeError("AUDIO_CPP_TALKER_PREFIX_CACHE_SLOTS must be an integer from 0 through 64") from exc
 if not 0 <= TALKER_PREFIX_CACHE_SLOTS <= 64:
     raise RuntimeError("AUDIO_CPP_TALKER_PREFIX_CACHE_SLOTS must be from 0 through 64")
+# How many prepared clone references the engine keeps.  The engine's own
+# default is one, so two alternating voices re-encode their reference on every
+# request (measured: about 0.45 s per second of reference, on the CPU).
+try:
+    VOICE_PROMPT_CACHE_SLOTS = int(os.environ.get("AUDIO_CPP_VOICE_PROMPT_CACHE_SLOTS", "4"))
+except ValueError as exc:
+    raise RuntimeError("AUDIO_CPP_VOICE_PROMPT_CACHE_SLOTS must be an integer from 1 through 16") from exc
+if not 1 <= VOICE_PROMPT_CACHE_SLOTS <= 16:
+    raise RuntimeError("AUDIO_CPP_VOICE_PROMPT_CACHE_SLOTS must be from 1 through 16")
 VOICE_LIBRARY_DIR = Path(os.environ.get("VOICE_LIBRARY_DIR", "/voices"))
 MIN_SYNTHESIS_FREE_MIB = 2048
 # The 0.6B reserve is derived from the observed 7,266 -> 1,636 MiB load delta
@@ -720,6 +729,9 @@ def _start_engine(model_id: str) -> None:
         # Retain the talker graph for native-streaming benchmarks.  This does
         # not change the BF16 checkpoint or permit a second resident model.
         "qwen3_tts.mem_saver": "false" if NATIVE_INCREMENTAL_PCM_ENABLED else "true",
+        # Prepared references are keyed by their exact audio and transcript,
+        # so a voice stays prepared while other voices speak in between.
+        "qwen3_tts.voice_prompt_cache_slots": str(VOICE_PROMPT_CACHE_SLOTS),
     }
     if NATIVE_INCREMENTAL_PCM_ENABLED and TALKER_PREFIX_CACHE_SLOTS > 0:
         # Sizes the engine's host-side clone prompt material cache.  The engine
@@ -741,6 +753,7 @@ def _start_engine(model_id: str) -> None:
         "child-start",
         model_id=model_id,
         memSaver=not NATIVE_INCREMENTAL_PCM_ENABLED,
+        voicePromptCacheSlots=VOICE_PROMPT_CACHE_SLOTS,
         talkerPrefixCacheSlots=TALKER_PREFIX_CACHE_SLOTS if NATIVE_INCREMENTAL_PCM_ENABLED else 0,
     )
 
@@ -900,6 +913,7 @@ async def health() -> dict[str, Any]:
                 "cuda_graphs_disabled": None,
                 "cuda_graphs_control_supported": False,
                 "cuda_graphs_mode": "engine-default-uncontrolled",
+                "voice_prompt_cache_slots": VOICE_PROMPT_CACHE_SLOTS,
                 "talker_prefix_cache_slots": TALKER_PREFIX_CACHE_SLOTS if NATIVE_INCREMENTAL_PCM_ENABLED else 0,
                 "talker_prefix_cache_state": (
                     "configured-experimental"
@@ -1432,6 +1446,7 @@ async def backend_models() -> dict[str, Any]:
             "gpu_guard": dict(gpu_guard_settings),
             "mem_saver": not NATIVE_INCREMENTAL_PCM_ENABLED,
             "native_incremental_pcm": NATIVE_INCREMENTAL_PCM_ENABLED,
+            "voice_prompt_cache_slots": VOICE_PROMPT_CACHE_SLOTS,
             "talker_prefix_cache_slots": TALKER_PREFIX_CACHE_SLOTS if NATIVE_INCREMENTAL_PCM_ENABLED else 0,
             "talker_prefix_cache_state": (
                 "configured-experimental"
