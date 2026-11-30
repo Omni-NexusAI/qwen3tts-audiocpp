@@ -3888,6 +3888,7 @@ async def prepare_voice(request: Request) -> JSONResponse:
             result["takeSelectionCalibrated"] = True
         except Exception:
             result["takeSelectionCalibrated"] = False
+        result["elapsedMs"] = round((time.monotonic() - started) * 1000, 1)
     _record_event(
         "voice-prepared",
         model_id=model_id,

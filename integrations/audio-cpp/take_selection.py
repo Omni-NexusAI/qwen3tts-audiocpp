@@ -20,13 +20,25 @@ from __future__ import annotations
 import io
 import json
 import math
+import os
 import struct
 import wave
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import numpy as np
+# The matrices here are small.  Left alone, OpenBLAS starts one thread per core
+# and the hand-offs cost far more than the arithmetic: on a 16-core host one
+# short embedding took 76 ms with 16 threads and 8 ms with two.  The limit is
+# read once when numpy loads, so it is removed again afterwards and the engine
+# child process does not inherit it.
+_blas_threads_before = os.environ.get("OPENBLAS_NUM_THREADS")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", os.environ.get("AUDIO_CPP_SCORER_THREADS", "2"))
+
+import numpy as np  # noqa: E402
+
+if _blas_threads_before is None:
+    os.environ.pop("OPENBLAS_NUM_THREADS", None)
 
 SAMPLE_RATE = 24000
 N_FFT = 1024
