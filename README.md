@@ -215,6 +215,7 @@ Useful endpoints include:
 | `POST /v1/backend/models/unload` | Release the current model |
 | `GET /v1/voices` | Live candidate-local Base clones |
 | `GET /v1/voices/profiles` | Editable voice-profile inventory |
+| `POST /v1/voices/prepare` | Prepare a clone reference ahead of its first phrase; returns timings, no audio |
 | `GET /v1/tuning/profiles` | Built-in and custom tuning definitions |
 | `POST /v1/tuning/resolve` | Resolve effective profile behavior and inactive fields |
 | `POST /v1/audio/speech` | OpenAI-style speech synthesis and native/buffered PCM |

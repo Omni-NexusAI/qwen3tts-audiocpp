@@ -1089,7 +1089,9 @@ async def create_voice_profile(payload: dict[str, Any]) -> dict[str, Any]:
         payload = {**source, **payload, "ref_audio": source["ref_audio"]}
     profile_id = token_hex(6)
     _write_candidate_profile(profile_id, payload)
-    return _candidate_profile_response()
+    # The inventory alone does not say which voice was just created; a client
+    # that creates a voice through the API needs its id to speak with it.
+    return {**_candidate_profile_response(), "id": profile_id, "voice": f"clone:{profile_id}"}
 
 
 @app.patch("/v1/voices/profiles/{profile_id}")
@@ -3322,6 +3324,76 @@ async def _native_clone_pcm_response(
             **_reference_headers(reference_stats, delivery_mode),
         },
     )
+
+
+PREPARE_VOICE_TEXT = "Ready."
+# Only what identifies the reference and decides which excerpt of it is used.
+PREPARE_VOICE_FIELDS = ("voice", "task_type", "ref_audio", "ref_text", "language", "tuning", "clone_snapshot")
+
+
+@app.post("/v1/voices/prepare")
+async def prepare_voice(request: Request) -> JSONResponse:
+    """Prepare one clone reference ahead of its first phrase.
+
+    The engine encodes a reference the first time a request uses it and keeps
+    the result in its voice prompt cache, keyed by the exact audio and
+    transcript.  This runs that first use now, as one very short private
+    utterance whose audio is discarded, so a client's setup period pays for
+    the encode instead of its first spoken phrase.  Send the same reference
+    fields, and the same ``tuning``, that the later speech requests will send.
+    """
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=422, detail="Prepare expects a JSON object.")
+    payload: dict[str, Any] = {key: body[key] for key in PREPARE_VOICE_FIELDS if key in body}
+    payload.update(input=PREPARE_VOICE_TEXT, response_format="pcm", stream=NATIVE_INCREMENTAL_PCM_ENABLED)
+    payload["_tuning_snapshot"] = _resolve_request_tuning(payload)
+    _apply_clone_profile(payload)
+    if not (payload.get("task_type") == "Base" or payload.get("ref_audio")):
+        raise HTTPException(
+            status_code=422,
+            detail="Prepare needs a clone voice, or a reference clip with its transcript.",
+        )
+    model_id = await _assert_synthesis_ready(payload)
+    started = time.monotonic()
+    byte_count = 0
+    if NATIVE_INCREMENTAL_PCM_ENABLED:
+        response: Any = await _native_clone_pcm_response(payload, model_id, request=request)
+        try:
+            async for chunk in response.body_iterator:
+                byte_count += len(chunk or b"")
+        finally:
+            await response._cleanup()
+    else:
+        async with generation_lock:
+            _revalidate_generation_admission(payload, model_id)
+            response = await _voice_clone_response(payload, request=request)
+        if response.status_code != 200:
+            return response
+        byte_count = len(response.body)
+    if byte_count == 0:
+        raise HTTPException(status_code=502, detail="Prepare produced no audio; the reference was not prepared.")
+    request_id = str(response.headers.get("X-TTS-Request-Id") or "")
+    outcome = REQUEST_OUTCOMES.get(request_id) or {}
+    result = {
+        "prepared": True,
+        "model": model_id,
+        "requestId": request_id or None,
+        # Time the engine spent building the reference: milliseconds when it
+        # was already prepared, seconds when this call had to encode it.
+        "promptMs": outcome.get("promptMs"),
+        "elapsedMs": round((time.monotonic() - started) * 1000, 1),
+        "voicePromptCacheSlots": VOICE_PROMPT_CACHE_SLOTS,
+        "referenceUsedSeconds": response.headers.get("X-TTS-Reference-Used-Seconds"),
+    }
+    _record_event(
+        "voice-prepared",
+        model_id=model_id,
+        promptMs=result["promptMs"],
+        elapsedMs=result["elapsedMs"],
+        voicePromptCacheSlots=VOICE_PROMPT_CACHE_SLOTS,
+    )
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
 async def _run_native_load_warmup(model_id: str) -> dict[str, Any]:

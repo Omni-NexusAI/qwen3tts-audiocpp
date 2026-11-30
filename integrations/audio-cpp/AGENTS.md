@@ -82,6 +82,16 @@
   only sizes the host-side prompt material cache; it defaults to zero and
   `mem_saver` always disables it. Generated speech state stays request-local.
   Native first-PCM latency remains a measured gate.
+- The supervisor sets `qwen3_tts.voice_prompt_cache_slots` at engine start
+  (`AUDIO_CPP_VOICE_PROMPT_CACHE_SLOTS`, default 4, range 1 to 16). With the
+  engine's default of one, alternating voices re-encode their reference on the
+  CPU for every request (about 0.45 s per second of reference). Do not lower the
+  default without measuring alternation. `POST /v1/voices/prepare` runs the same
+  admission, reference pairing and tuning resolution as a speech request, speaks
+  one short private utterance, discards the audio, and reports timings only;
+  its status event carries no reference audio, text or hash. `POST
+  /v1/voices/profiles` returns the new voice's `id` and `voice` beside the
+  inventory.
 - The speaker encoder graph must match the reference's frame count exactly.
   Its pooling averages over every graph frame, so a reused larger graph changes
   the speaker embedding and breaks seed reproducibility for that voice.
