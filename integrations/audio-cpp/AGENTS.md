@@ -92,6 +92,19 @@
   its status event carries no reference audio, text or hash. `POST
   /v1/voices/profiles` returns the new voice's `id` and `voice` beside the
   inventory.
+- Remote access is a separate listener (container port 8082) that wraps the
+  same app in `RemoteAccessGate`; the local port (8080) never checks a key and
+  no middleware is added to the app. The gate fails closed: 503 unless remote
+  access is switched on and a key exists, 401 without a valid `Authorization:
+  Bearer` key (constant-time comparison of SHA-256 digests), 403 for any route
+  not in `REMOTE_ALLOWED_ROUTES`. Keep that list to speech, read-only status
+  and model load; never add voice creation, change, deletion or selection,
+  reference-audio download, unload, or a settings route to it without the
+  user's decision. Store only the key's hash, return the key once, and keep it
+  out of events and status. Only the local server drives the app lifespan
+  (`lifespan="off"` on the remote one), and a failed remote bind must not stop
+  the local port. Compose publishes every port on `127.0.0.1` by default; the
+  remote port alone may be opened with `AUDIO_CPP_REMOTE_BIND`.
 - The speaker encoder graph must match the reference's frame count exactly.
   Its pooling averages over every graph frame, so a reused larger graph changes
   the speaker embedding and breaks seed reproducibility for that voice.

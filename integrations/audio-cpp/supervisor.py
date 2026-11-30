@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
+import hmac
 import io
 import json
 import logging
@@ -17,7 +19,7 @@ import time
 import wave
 from collections import OrderedDict, deque
 from pathlib import Path
-from secrets import token_hex
+from secrets import token_hex, token_urlsafe
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
@@ -96,6 +98,11 @@ MIN_FREE_MIB = {
 MAX_BUSY_PERCENT = 85
 MAX_SYNTHESIS_BUSY_PERCENT = 95
 GPU_GUARD_SETTINGS_PATH = VOICE_LIBRARY_DIR / "candidate_gpu_guard.json"
+REMOTE_ACCESS_SETTINGS_PATH = VOICE_LIBRARY_DIR / "remote_access.json"
+# Container port of the remote listener.  Compose publishes it on loopback
+# unless the operator deliberately opens it (AUDIO_CPP_REMOTE_BIND).
+REMOTE_ACCESS_PORT = 8082
+REMOTE_ACCESS_ENV_KEY = os.environ.get("AUDIO_CPP_REMOTE_API_KEY", "").strip()
 VOICE_STUDIO_SETTINGS_PATH = VOICE_LIBRARY_DIR / "voice_studio_settings.json"
 TUNING_PROFILES_PATH = VOICE_LIBRARY_DIR / "tts_profiles.json"
 GPU_GUARD_MODES = {"enforced", "custom", "disabled"}
@@ -948,6 +955,7 @@ async def control_status() -> dict[str, Any]:
         "events": list(EVENTS),
         "gpu_guard": dict(gpu_guard_settings),
         "enforced_gpu_policy": _enforced_gpu_policy(),
+        "remoteAccess": _remote_access_status(),
     }
 
 
@@ -999,6 +1007,184 @@ async def control_gpu_guard() -> dict[str, Any]:
 @app.post("/control/gpu-guard")
 async def control_gpu_guard_update(payload: dict[str, Any]) -> dict[str, Any]:
     return _update_gpu_guard(payload)
+
+
+# --- Remote access -----------------------------------------------------------
+# The local port (8080) is published on loopback only and takes no key: Voice
+# Studio and same-machine clients keep working unchanged.  Inside a container
+# every caller arrives from the same bridge address, so "remote" cannot be told
+# from "local" by address.  Remote devices therefore get their own listener,
+# which serves the same app behind a gate: off unless switched on, one API key
+# sent the OpenAI way, and only the speech routes.
+
+REMOTE_ALLOWED_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (method, re.compile(pattern)) for method, pattern in (
+        ("POST", r"/v1/audio/speech"),
+        ("POST", r"/v1/audio/voice-clone"),
+        ("GET", r"/v1/audio/outcomes/[0-9a-f]{32}"),
+        ("GET", r"/health"),
+        ("GET", r"/control/status"),
+        ("GET", r"/v1/models"),
+        ("GET", r"/v1/backend/models"),
+        ("GET", r"/v1/voices"),
+        ("GET", r"/v1/voices/profiles"),
+        ("GET", r"/v1/tuning/profiles"),
+        ("POST", r"/v1/tuning/resolve"),
+        ("POST", r"/v1/backend/models/switch"),
+    )
+)
+
+
+def _default_remote_access_settings() -> dict[str, Any]:
+    return {"enabled": False, "key_sha256": None, "key_created_at": None}
+
+
+def _load_remote_access_settings() -> dict[str, Any]:
+    settings = _default_remote_access_settings()
+    try:
+        saved = json.loads(REMOTE_ACCESS_SETTINGS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return settings
+    if isinstance(saved, dict):
+        settings.update({key: saved[key] for key in settings if key in saved})
+    settings["enabled"] = settings["enabled"] is True
+    if not (isinstance(settings["key_sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", settings["key_sha256"])):
+        settings["key_sha256"] = None
+        settings["key_created_at"] = None
+    return settings
+
+
+remote_access_settings: dict[str, Any] = _load_remote_access_settings()
+remote_access_failed_attempts = 0
+
+
+def _save_remote_access_settings() -> None:
+    """Atomically persist the remote switch and the key's hash, never the key."""
+    VOICE_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+    temporary = REMOTE_ACCESS_SETTINGS_PATH.with_suffix(".tmp")
+    temporary.write_text(json.dumps(remote_access_settings, indent=2, sort_keys=True), encoding="utf-8")
+    temporary.replace(REMOTE_ACCESS_SETTINGS_PATH)
+
+
+def _remote_key_hashes() -> list[str]:
+    hashes: list[str] = []
+    if remote_access_settings.get("key_sha256"):
+        hashes.append(str(remote_access_settings["key_sha256"]))
+    if REMOTE_ACCESS_ENV_KEY:
+        hashes.append(hashlib.sha256(REMOTE_ACCESS_ENV_KEY.encode("utf-8")).hexdigest())
+    return hashes
+
+
+def _remote_access_active() -> bool:
+    """Remote requests are served only when switched on and a key exists."""
+    return remote_access_settings.get("enabled") is True and bool(_remote_key_hashes())
+
+
+def _remote_access_status() -> dict[str, Any]:
+    sources = [name for name, present in (
+        ("generated", bool(remote_access_settings.get("key_sha256"))),
+        ("environment", bool(REMOTE_ACCESS_ENV_KEY)),
+    ) if present]
+    return {
+        "enabled": remote_access_settings.get("enabled") is True,
+        "active": _remote_access_active(),
+        "keySet": bool(sources),
+        "keySource": "+".join(sources) or None,
+        "keyCreatedAt": remote_access_settings.get("key_created_at"),
+        "containerPort": REMOTE_ACCESS_PORT,
+        "failedAttempts": remote_access_failed_attempts,
+        "allowedRoutes": [f"{method} {pattern.pattern}" for method, pattern in REMOTE_ALLOWED_ROUTES],
+    }
+
+
+def _update_remote_access(payload: dict[str, Any]) -> dict[str, Any]:
+    """Switch remote access on or off, and create, replace or revoke its key."""
+    flags = {}
+    for name in ("enabled", "generate_key", "revoke_key"):
+        value = payload.get(name)
+        if value is not None and not isinstance(value, bool):
+            raise HTTPException(status_code=422, detail=f"{name} must be true or false.")
+        flags[name] = value
+    if flags["generate_key"] and flags["revoke_key"]:
+        raise HTTPException(status_code=422, detail="Choose generate_key or revoke_key, not both.")
+    enabled = remote_access_settings["enabled"] if flags["enabled"] is None else flags["enabled"]
+    new_key = None
+    if flags["revoke_key"]:
+        remote_access_settings.update(key_sha256=None, key_created_at=None)
+    # Switching on with no key at all would leave a port that can never answer,
+    # so a key is created in the same step and returned once.
+    if flags["generate_key"] or (enabled and not flags["revoke_key"] and not _remote_key_hashes()):
+        new_key = "acpp_" + token_urlsafe(32)
+        remote_access_settings.update(
+            key_sha256=hashlib.sha256(new_key.encode("utf-8")).hexdigest(),
+            key_created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        )
+    remote_access_settings["enabled"] = bool(enabled)
+    _save_remote_access_settings()
+    _record_event(
+        "remote-access-updated",
+        enabled=bool(enabled),
+        active=_remote_access_active(),
+        keyReplaced=new_key is not None,
+        keyRevoked=bool(flags["revoke_key"]),
+    )
+    result: dict[str, Any] = {"remote_access": _remote_access_status()}
+    if new_key is not None:
+        result["key"] = new_key
+        result["key_note"] = "Shown once. Only its hash is stored; generate a new key if this one is lost."
+    return result
+
+
+@app.get("/control/remote-access")
+async def control_remote_access() -> dict[str, Any]:
+    return {"remote_access": _remote_access_status()}
+
+
+@app.post("/control/remote-access")
+async def control_remote_access_update(payload: dict[str, Any]) -> JSONResponse:
+    return JSONResponse(_update_remote_access(payload), headers={"Cache-Control": "no-store"})
+
+
+class RemoteAccessGate:
+    """ASGI gate in front of the app, served on the remote port only."""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        global remote_access_failed_attempts
+        if scope["type"] != "http":
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+            return
+
+        async def refuse(status: int, detail: str, headers: dict[str, str] | None = None) -> None:
+            response = JSONResponse(
+                {"detail": detail}, status_code=status,
+                headers={"Cache-Control": "no-store", **(headers or {})},
+            )
+            await response(scope, receive, send)
+
+        if not _remote_access_active():
+            await refuse(503, "Remote access is switched off on this speech server.")
+            return
+        supplied = ""
+        for name, value in scope.get("headers") or []:
+            if name == b"authorization":
+                supplied = value.decode("latin-1")
+        scheme, _, token = supplied.partition(" ")
+        token = token.strip()
+        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        matches = [hmac.compare_digest(digest, known) for known in _remote_key_hashes()]
+        if scheme.lower() != "bearer" or not token or not any(matches):
+            remote_access_failed_attempts += 1
+            await refuse(401, "A valid API key is required.", {"WWW-Authenticate": "Bearer"})
+            return
+        method, path = str(scope["method"]).upper(), str(scope["path"])
+        if not any(method == allowed and pattern.fullmatch(path) for allowed, pattern in REMOTE_ALLOWED_ROUTES):
+            await refuse(403, "This route is not available remotely.")
+            return
+        await self.inner(scope, receive, send)
 
 
 @app.get("/v1/models")
@@ -3501,6 +3687,30 @@ async def llamacpp_audio_turn(request: Request) -> StreamingResponse:
     return StreamingResponse(relay(), media_type="text/event-stream")
 
 
-if __name__ == "__main__":
+async def _serve() -> None:
+    """Serve the local port and, beside it, the gated remote port."""
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8080)
+
+    local = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=8080))
+    # The same app, so startup and shutdown hooks must run once: only the local
+    # server drives the lifespan.
+    remote = uvicorn.Server(uvicorn.Config(
+        RemoteAccessGate(app), host="0.0.0.0", port=REMOTE_ACCESS_PORT, lifespan="off",
+    ))
+
+    async def serve_remote() -> None:
+        try:
+            await remote.serve()
+        except (SystemExit, Exception) as exc:  # a failed bind must not take the local port down
+            _record_event("remote-listener-stopped", error=repr(exc)[:200])
+
+    remote_task = asyncio.create_task(serve_remote())
+    try:
+        await local.serve()
+    finally:
+        remote.should_exit = True
+        await remote_task
+
+
+if __name__ == "__main__":
+    asyncio.run(_serve())
