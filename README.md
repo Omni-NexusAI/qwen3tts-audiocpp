@@ -315,16 +315,17 @@ another take with a different seed, up to three, and sends the best one.
 - **Or for every short request:** the Voice Studio switch, or `POST
   /control/take-selection` with `{"apply_to_all": true}`; for clients that
   cannot send extra fields. Other settings: `max_takes` (1 to 5), `max_chars`
-  (default 40), `max_added_seconds` (default 2).
+  (default 40), `max_added_seconds` (default 2: no new take is started once selection has run that long).
 - **Applies to:** cloned voices, `response_format: "pcm"` (streamed or not),
   text of at most `max_chars` characters. Everything else is delivered exactly
   as before and says why in `X-TTS-Take-Selection: skipped-<reason>`
   (`long-text`, `format`, `pinned-engine`, `not-a-clone`, `calibrating`,
   `unavailable`).
 - **What it costs:** nothing is sent until a take is finished, so the phrase
-  starts later. Measured on the 1.7B model: first sound 0.28 s without it; one
-  finished take is 0.43 to 0.88 s; about 0.6 to 1.5 s on average with it, up to
-  2.6 s when all three takes are needed.
+  starts later. Measured on the 1.7B model over six short phrases: first sound
+  about 0.4 s without it; with it, 0.6 to 1.4 s at the median and 0.9 to 1.8 s
+  on average, because a third to a half of requests need a second or third
+  take.
 - **What the response says:** `X-TTS-Take-Selection: applied`, `-Takes`,
   `-Picked`, `-Passed`, `-Similarity`, `-Pitch-Hz`, `-Elapsed-Ms`; `X-TTS-Seed`
   is the picked take's seed; `X-TTS-Streaming-Mode: buffered-take-selection`.

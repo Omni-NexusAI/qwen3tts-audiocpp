@@ -982,7 +982,7 @@ def build_app(initial_base_url: str, initial_library_dir: Path) -> gr.Blocks:
                     with gr.Row():
                         take_selection_max_takes = gr.Number(label="Takes to try at most", value=3, precision=0, minimum=1, maximum=5)
                         take_selection_max_chars = gr.Number(label="Longest text it applies to (characters)", value=40, precision=0, minimum=1, maximum=200)
-                        take_selection_max_added = gr.Number(label="Stop retrying after (seconds added)", value=2.0, minimum=0, maximum=10)
+                        take_selection_max_added = gr.Number(label="Start no new take after (seconds)", value=2.0, minimum=0, maximum=10)
                     take_selection_save_btn = gr.Button("Apply take selection settings", variant="secondary")
                     take_selection_status_md = gr.Markdown("", elem_classes=["small"])
 

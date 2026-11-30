@@ -2499,13 +2499,11 @@ async def _take_selected_response(payload: dict[str, Any], model_id: str, reques
     if first_seed is None:
         first_seed = int.from_bytes(os.urandom(4), "little")
     started = time.monotonic()
-    first_take_seconds: float | None = None
     takes: list[dict[str, Any]] = []
     for index in range(int(plan["max_takes"])):
         # Take 1 keeps the request's own seed, so a first take that passes is
         # the audio the request would have produced anyway.
         seed = (int(first_seed) + index * TAKE_SEED_STEP) & 0xFFFFFFFF
-        take_started = time.monotonic()
         try:
             outcome = await _collect_take(payload, model_id, request, seed)
         except HTTPException:
@@ -2520,11 +2518,11 @@ async def _take_selected_response(payload: dict[str, Any], model_id: str, reques
         score = await asyncio.to_thread(
             take_selection.score_take, encoder, calibration, take_selection.pcm16_to_float(pcm))
         takes.append({"score": score, "pcm": pcm, "headers": headers, "seed": seed})
-        if first_take_seconds is None:
-            first_take_seconds = time.monotonic() - take_started
         if score.passed:
             break
-        if time.monotonic() - started - first_take_seconds >= float(take_selection_settings["max_added_seconds"]):
+        # No new take is started once selection has run this long, so the worst
+        # case is this budget plus one take rather than every take allowed.
+        if time.monotonic() - started >= float(take_selection_settings["max_added_seconds"]):
             break
         is_disconnected = getattr(request, "is_disconnected", None)
         if is_disconnected is not None and await is_disconnected():
