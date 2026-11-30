@@ -17,9 +17,11 @@ engine's ``speaker_encoder.cpp``.
 """
 from __future__ import annotations
 
+import io
 import json
 import math
 import struct
+import wave
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -343,6 +345,31 @@ def score_take(encoder: SpeakerEncoder, calibration: VoiceCalibration, samples: 
 def rank_key(score: TakeScore) -> tuple[int, float]:
     """Higher is better: takes inside the pitch band first, then by similarity."""
     return (0 if score.in_pitch_band is False else 1, score.similarity if score.similarity is not None else -1.0)
+
+
+def wav_to_float_24k(data: bytes) -> np.ndarray:
+    """Decode an integer-PCM WAV to mono float samples at 24 kHz (linear resampling, as the engine does)."""
+    with wave.open(io.BytesIO(data), "rb") as reader:
+        channels, width, rate = reader.getnchannels(), reader.getsampwidth(), reader.getframerate()
+        raw = reader.readframes(reader.getnframes())
+    if width == 1:
+        samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    elif width == 2:
+        samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    elif width == 3:
+        triples = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3).astype(np.int32)
+        values = triples[:, 0] | (triples[:, 1] << 8) | (triples[:, 2] << 16)
+        samples = np.where(values >= 1 << 23, values - (1 << 24), values).astype(np.float32) / float(1 << 23)
+    elif width == 4:
+        samples = np.frombuffer(raw, dtype="<i4").astype(np.float32) / float(1 << 31)
+    else:
+        raise ValueError("unsupported WAV sample width")
+    if channels > 1:
+        samples = samples[: len(samples) - len(samples) % channels].reshape(-1, channels).mean(axis=1)
+    if rate != SAMPLE_RATE and len(samples):
+        target = max(1, int(round(len(samples) * SAMPLE_RATE / rate)))
+        samples = np.interp(np.arange(target) * (rate / SAMPLE_RATE), np.arange(len(samples)), samples)
+    return np.asarray(samples, dtype=np.float32)
 
 
 def pcm16_to_float(pcm: bytes) -> np.ndarray:

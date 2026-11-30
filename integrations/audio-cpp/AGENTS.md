@@ -105,6 +105,24 @@
   (`lifespan="off"` on the remote one), and a failed remote bind must not stop
   the local port. Compose publishes every port on `127.0.0.1` by default; the
   remote port alone may be opened with `AUDIO_CPP_REMOTE_BIND`.
+- Take selection is opt-in and must stay off by default: without a request
+  field, header or the server-wide switch, a speech request makes one engine
+  call and returns the same bytes and headers as before. `take_selection` is
+  always removed from the payload before the engine sees it. It applies only
+  to clone requests with `response_format: "pcm"` and short text, never to
+  a request that pins the engine epoch and supervisor instance, and never to
+  the full-quality WAV path. Takes go through the normal request path one at a
+  time, so every existing check, the generation lock and the outcome record
+  still apply. A selected response is labelled
+  `X-TTS-Streaming-Mode: buffered-take-selection` and carries no
+  `X-TTS-Native-*` header: whole takes were generated first, so it must not
+  claim incremental delivery. Take 1 keeps the request's seed. Scoring lives in
+  `take_selection.py` (numpy and the standard library only; the image has no
+  torch) and mirrors the engine's speaker encoder front end; keep the two in
+  step. Calibrations are kept in memory only, so a voice that is never saved
+  leaves nothing on disk. The defaults (pitch band, similarity margin) come
+  from a replay against takes a listener approved; change them only with new
+  listening evidence.
 - The speaker encoder graph must match the reference's frame count exactly.
   Its pooling averages over every graph frame, so a reused larger graph changes
   the speaker embedding and breaks seed reproducibility for that voice.

@@ -38,6 +38,13 @@ from profile_library import (  # noqa: E402
     valid_profile_id,
 )
 
+try:  # numpy only; without it the feature reports itself unavailable
+    import take_selection  # noqa: E402
+    TAKE_SELECTION_IMPORT_ERROR: str | None = None
+except Exception as exc:  # pragma: no cover - depends on the image
+    take_selection = None  # type: ignore[assignment]
+    TAKE_SELECTION_IMPORT_ERROR = repr(exc)[:200]
+
 
 class _OwnedStreamingResponse(StreamingResponse):
     """Streaming response whose external resources survive only for its ASGI call.
@@ -956,6 +963,7 @@ async def control_status() -> dict[str, Any]:
         "gpu_guard": dict(gpu_guard_settings),
         "enforced_gpu_policy": _enforced_gpu_policy(),
         "remoteAccess": _remote_access_status(),
+        "takeSelection": _take_selection_status(),
     }
 
 
@@ -2275,14 +2283,317 @@ def _resolve_request_tuning(
     }
 
 
+# --- Take selection for short phrases -----------------------------------------
+# A very short phrase often comes out in a voice that is not the clone, whatever
+# the seed or sampler.  When a request (or the server-wide switch) asks for it,
+# the supervisor finishes a whole short take, checks it against the reference,
+# and tries another seed when the check fails.  This delays the first sound of
+# those phrases, so it is off unless asked for.
+
+TAKE_SELECTION_SETTINGS_PATH = VOICE_LIBRARY_DIR / "take_selection_settings.json"
+TAKE_SELECTION_MODE = "buffered-take-selection"
+TAKE_SEED_STEP = 0x9E3779B1
+TAKE_CALIBRATION_CAPACITY = 8
+TAKE_ENCODERS: dict[str, Any] = {}
+TAKE_CALIBRATIONS: OrderedDict[str, Any] = OrderedDict()
+TAKE_CALIBRATION_TASKS: dict[str, "asyncio.Task[Any]"] = {}
+
+
+def _default_take_selection_settings() -> dict[str, Any]:
+    return {"apply_to_all": False, "max_takes": 3, "max_chars": 40, "max_added_seconds": 2.0}
+
+
+def _validated_take_selection_settings(candidate: dict[str, Any]) -> dict[str, Any]:
+    settings = dict(candidate)
+    if not isinstance(settings.get("apply_to_all"), bool):
+        raise ValueError("apply_to_all must be true or false.")
+    for key, low, high in (("max_takes", 1, 5), ("max_chars", 1, 200)):
+        value = settings.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            raise ValueError(f"{key} must be a whole number from {low} through {high}.")
+    value = settings.get("max_added_seconds")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 10:
+        raise ValueError("max_added_seconds must be from 0 through 10.")
+    settings["max_added_seconds"] = float(value)
+    return settings
+
+
+def _load_take_selection_settings() -> dict[str, Any]:
+    settings = _default_take_selection_settings()
+    try:
+        saved = json.loads(TAKE_SELECTION_SETTINGS_PATH.read_text(encoding="utf-8"))
+        if isinstance(saved, dict):
+            settings = _validated_take_selection_settings(
+                {**settings, **{key: saved[key] for key in settings if key in saved}})
+    except (OSError, ValueError):
+        return _default_take_selection_settings()
+    return settings
+
+
+take_selection_settings: dict[str, Any] = _load_take_selection_settings()
+
+
+def _take_selection_status() -> dict[str, Any]:
+    return {
+        **take_selection_settings,
+        "available": take_selection is not None,
+        "unavailableReason": TAKE_SELECTION_IMPORT_ERROR,
+        "formats": ["pcm"],
+        "calibratedVoices": len(TAKE_CALIBRATIONS),
+    }
+
+
+def _update_take_selection(payload: dict[str, Any]) -> dict[str, Any]:
+    known = _default_take_selection_settings()
+    unknown = sorted(set(payload) - set(known))
+    if unknown:
+        raise HTTPException(status_code=422, detail=f"Unknown take selection setting: {', '.join(unknown)}.")
+    try:
+        updated = _validated_take_selection_settings({**take_selection_settings, **payload})
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    take_selection_settings.clear()
+    take_selection_settings.update(updated)
+    VOICE_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+    temporary = TAKE_SELECTION_SETTINGS_PATH.with_suffix(".tmp")
+    temporary.write_text(json.dumps(take_selection_settings, indent=2, sort_keys=True), encoding="utf-8")
+    temporary.replace(TAKE_SELECTION_SETTINGS_PATH)
+    _record_event("take-selection-updated", settings=dict(take_selection_settings))
+    return {"take_selection": _take_selection_status()}
+
+
+@app.get("/control/take-selection")
+async def control_take_selection() -> dict[str, Any]:
+    return {"take_selection": _take_selection_status()}
+
+
+@app.post("/control/take-selection")
+async def control_take_selection_update(payload: dict[str, Any]) -> dict[str, Any]:
+    return _update_take_selection(payload)
+
+
+def _take_selection_request(payload: dict[str, Any], request: Any) -> dict[str, Any] | None:
+    """Read and remove the per-request choice; None means this request is not selected.
+
+    The field is always removed so it never reaches the engine.
+    """
+    raw = payload.pop("take_selection", None)
+    headers = getattr(request, "headers", None)
+    header = str(headers.get("x-tts-take-selection") or "").strip().lower() if headers is not None else ""
+    if raw is None and header:
+        if header in {"on", "true", "1"}:
+            raw = True
+        elif header in {"off", "false", "0"}:
+            raw = False
+        else:
+            raise HTTPException(status_code=422, detail="X-TTS-Take-Selection must be on or off.")
+    if raw is None:
+        raw = bool(take_selection_settings["apply_to_all"])
+    if raw is False:
+        return None
+    max_takes = int(take_selection_settings["max_takes"])
+    if isinstance(raw, dict):
+        if set(raw) - {"max_takes"}:
+            raise HTTPException(status_code=422, detail="take_selection accepts only max_takes.")
+        requested = raw.get("max_takes", max_takes)
+        if isinstance(requested, bool) or not isinstance(requested, int) or not 1 <= requested <= 5:
+            raise HTTPException(status_code=422, detail="take_selection.max_takes must be a whole number from 1 through 5.")
+        max_takes = requested
+    elif raw is not True:
+        raise HTTPException(status_code=422, detail="take_selection must be true, false, or an object with max_takes.")
+    return {"max_takes": max_takes}
+
+
+def _take_selection_skip_reason(payload: dict[str, Any]) -> str | None:
+    """Why a request that asked for take selection is delivered the normal way instead."""
+    if take_selection is None:
+        return "unavailable"
+    if not (payload.get("task_type") == "Base" or payload.get("ref_audio")):
+        return "not-a-clone"
+    if str(payload.get("response_format") or "wav").strip().lower() != "pcm":
+        return "format"
+    if payload.get("_lifecycle_pair_supplied"):
+        # A client that pins the engine epoch and supervisor instance relies on
+        # the exact delivery contract it asked for.
+        return "pinned-engine"
+    text = str(payload.get("input") or payload.get("text") or "").strip()
+    if not text or len(text) > int(take_selection_settings["max_chars"]):
+        return "long-text"
+    return None
+
+
+def _build_take_calibration(model_id: str, reference_b64: str) -> tuple[Any, Any]:
+    """Blocking: load the model's speaker encoder if needed and calibrate one reference."""
+    encoder = TAKE_ENCODERS.get(model_id)
+    if encoder is None:
+        encoder = take_selection.SpeakerEncoder.from_checkpoint(Path(str(_models()[model_id]["path"])) / "model.safetensors")
+        TAKE_ENCODERS.clear()  # one resident model, one encoder
+        TAKE_ENCODERS[model_id] = encoder
+    samples = take_selection.wav_to_float_24k(base64.b64decode(reference_b64))
+    return encoder, take_selection.calibrate(encoder, samples)
+
+
+async def _take_calibration(payload: dict[str, Any], model_id: str, *, wait: bool) -> tuple[Any, Any] | None:
+    """The (encoder, calibration) pair for this request's reference.
+
+    Kept in memory only, keyed by the model and the exact reference clip, so a
+    voice that is never saved leaves nothing on disk.  With ``wait`` false a
+    missing calibration is started in the background and None is returned.
+    """
+    reference = str(payload.get("ref_audio") or "")
+    key = hashlib.sha256(model_id.encode("utf-8") + b"\0" + reference.encode("ascii", "ignore")).hexdigest()
+    cached = TAKE_CALIBRATIONS.get(key)
+    if cached is not None:
+        TAKE_CALIBRATIONS.move_to_end(key)
+        return cached
+    task = TAKE_CALIBRATION_TASKS.get(key)
+    if task is None:
+        async def build() -> tuple[Any, Any]:
+            try:
+                pair = await asyncio.to_thread(_build_take_calibration, model_id, reference)
+                TAKE_CALIBRATIONS[key] = pair
+                while len(TAKE_CALIBRATIONS) > TAKE_CALIBRATION_CAPACITY:
+                    TAKE_CALIBRATIONS.popitem(last=False)
+                return pair
+            finally:
+                TAKE_CALIBRATION_TASKS.pop(key, None)
+
+        task = asyncio.create_task(build())
+        # A background failure is reported by the next request that waits.
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        TAKE_CALIBRATION_TASKS[key] = task
+    if not wait:
+        return None
+    return await asyncio.shield(task)
+
+
+async def _collect_take(payload: dict[str, Any], model_id: str, request: Any, seed: int) -> tuple[bytes, dict[str, str]] | Response:
+    """Generate one whole take as PCM through the normal request path."""
+    take = {key: value for key, value in payload.items() if key not in {"_tuning_snapshot", "_outcome_id"}}
+    take.update(response_format="pcm", stream=NATIVE_INCREMENTAL_PCM_ENABLED)
+    take["_tuning_snapshot"] = _resolve_request_tuning(take)
+    take["_tuning_snapshot"].setdefault("engine_fields", {})["seed"] = seed
+    if NATIVE_INCREMENTAL_PCM_ENABLED:
+        response: Any = await _native_clone_pcm_response(take, model_id, request=request)
+        chunks: list[bytes] = []
+        try:
+            async for chunk in response.body_iterator:
+                if chunk:
+                    chunks.append(chunk)
+        finally:
+            await response._cleanup()
+        return b"".join(chunks), dict(response.headers)
+    async with generation_lock:
+        _revalidate_generation_admission(take, model_id)
+        response = await _voice_clone_response(take, request=request)
+    if response.status_code != 200:
+        return response
+    return bytes(response.body), dict(response.headers)
+
+
+async def _take_selected_response(payload: dict[str, Any], model_id: str, request: Any,
+                                  plan: dict[str, Any], pair: tuple[Any, Any]) -> Response:
+    encoder, calibration = pair
+    snapshot = payload.get("_tuning_snapshot") if isinstance(payload.get("_tuning_snapshot"), dict) else {}
+    first_seed = (snapshot.get("engine_fields") or {}).get("seed")
+    if first_seed is None:
+        first_seed = int.from_bytes(os.urandom(4), "little")
+    started = time.monotonic()
+    first_take_seconds: float | None = None
+    takes: list[dict[str, Any]] = []
+    for index in range(int(plan["max_takes"])):
+        # Take 1 keeps the request's own seed, so a first take that passes is
+        # the audio the request would have produced anyway.
+        seed = (int(first_seed) + index * TAKE_SEED_STEP) & 0xFFFFFFFF
+        take_started = time.monotonic()
+        try:
+            outcome = await _collect_take(payload, model_id, request, seed)
+        except HTTPException:
+            if takes:
+                break
+            raise
+        if isinstance(outcome, Response):
+            if takes:
+                break
+            return outcome
+        pcm, headers = outcome
+        score = await asyncio.to_thread(
+            take_selection.score_take, encoder, calibration, take_selection.pcm16_to_float(pcm))
+        takes.append({"score": score, "pcm": pcm, "headers": headers, "seed": seed})
+        if first_take_seconds is None:
+            first_take_seconds = time.monotonic() - take_started
+        if score.passed:
+            break
+        if time.monotonic() - started - first_take_seconds >= float(take_selection_settings["max_added_seconds"]):
+            break
+        is_disconnected = getattr(request, "is_disconnected", None)
+        if is_disconnected is not None and await is_disconnected():
+            break
+    chosen = takes[-1] if takes[-1]["score"].passed else max(takes, key=lambda take: take_selection.rank_key(take["score"]))
+    picked = takes.index(chosen) + 1
+    elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+    summary = {
+        "takes": [{"seed": take["seed"], **take["score"].to_json()} for take in takes],
+        "picked": picked,
+        "passed": chosen["score"].passed,
+        "elapsedMs": elapsed_ms,
+    }
+    headers = {
+        name: value for name, value in chosen["headers"].items()
+        if name.lower().startswith(("x-tts-", "x-audiocpp-")) and not name.lower().startswith("x-tts-native-")
+    }
+    headers = {name.lower(): value for name, value in headers.items()}
+    headers.update({
+        # Whole takes were generated and one was sent afterwards: this is not
+        # incremental streaming and must not be labelled as such.
+        "x-tts-streaming-mode": TAKE_SELECTION_MODE,
+        "x-tts-take-selection": "applied",
+        "x-tts-take-selection-takes": str(len(takes)),
+        "x-tts-take-selection-picked": str(picked),
+        "x-tts-take-selection-passed": "true" if chosen["score"].passed else "false",
+        "x-tts-take-selection-elapsed-ms": str(elapsed_ms),
+        "x-tts-seed": str(chosen["seed"]),
+        "x-tts-format": "pcm",
+    })
+    if chosen["score"].similarity is not None:
+        headers["x-tts-take-selection-similarity"] = f"{chosen['score'].similarity:.4f}"
+    if chosen["score"].pitch_hz is not None:
+        headers["x-tts-take-selection-pitch-hz"] = f"{chosen['score'].pitch_hz:.1f}"
+    record = REQUEST_OUTCOMES.get(str(headers.get("x-tts-request-id") or ""))
+    if record is not None:
+        record["takeSelection"] = summary
+    _record_event("take-selection", model_id=model_id, **summary)
+    return Response(content=chosen["pcm"], media_type="audio/pcm", headers=headers)
+
+
 @app.post("/v1/audio/speech")
 async def speech(request: Request) -> Response:
     payload = await request.json()
+    take_plan = _take_selection_request(payload, request)
     payload.setdefault("response_format", "wav")
     payload.setdefault("stream", False)
     payload["_tuning_snapshot"] = _resolve_request_tuning(payload)
     _apply_clone_profile(payload)
     model_id = await _assert_synthesis_ready(payload)
+    if take_plan is None:
+        return await _speech_response(payload, model_id, request)
+    skipped = _take_selection_skip_reason(payload)
+    if skipped is None:
+        try:
+            pair = await _take_calibration(payload, model_id, wait=False)
+        except Exception:
+            pair, skipped = None, "calibration-failed"
+        if pair is not None:
+            return await _take_selected_response(payload, model_id, request, take_plan, pair)
+        # The first eligible request for a voice is delivered the normal way
+        # while its reference is measured in the background.
+        skipped = skipped or "calibrating"
+    response = await _speech_response(payload, model_id, request)
+    response.headers["X-TTS-Take-Selection"] = f"skipped-{skipped}"
+    return response
+
+
+async def _speech_response(payload: dict[str, Any], model_id: str, request: Request) -> Response:
     if _native_pcm_requested(payload):
         if not NATIVE_INCREMENTAL_PCM_ENABLED:
             raise HTTPException(status_code=409, detail="Native incremental PCM is not enabled in this candidate build; use buffered phrase PCM or deploy a validated native build.")
@@ -3572,6 +3883,13 @@ async def prepare_voice(request: Request) -> JSONResponse:
         "voicePromptCacheSlots": VOICE_PROMPT_CACHE_SLOTS,
         "referenceUsedSeconds": response.headers.get("X-TTS-Reference-Used-Seconds"),
     }
+    if take_selection is not None:
+        # Measure the reference now, so the first short phrase can already be checked.
+        try:
+            await _take_calibration(payload, model_id, wait=True)
+            result["takeSelectionCalibrated"] = True
+        except Exception:
+            result["takeSelectionCalibrated"] = False
     _record_event(
         "voice-prepared",
         model_id=model_id,
