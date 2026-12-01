@@ -68,6 +68,7 @@ COPY integrations/audio-cpp/gradio_voice_studio.py /opt/voice-studio/gradio_voic
 COPY integrations/audio-cpp/profile_library.py /opt/voice-studio/profile_library.py
 COPY integrations/audio-cpp/supervisor.py /opt/audio-cpp-supervisor.py
 COPY integrations/audio-cpp/profile_library.py /opt/profile_library.py
+COPY integrations/audio-cpp/take_selection.py /opt/take_selection.py
 COPY integrations/audio-cpp/entrypoint.sh /usr/local/bin/audio-cpp-candidate
 RUN chmod +x /usr/local/bin/audio-cpp-candidate
 

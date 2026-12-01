@@ -224,6 +224,7 @@ Useful endpoints include:
 | `GET /v1/audio/outcomes/{id}` | Final result of one speech request, by its `X-TTS-Request-Id` |
 | `GET /control/status` | Model state, load timing, engine epoch, recent events, and GPU guard |
 | `GET`/`POST /control/remote-access` | Remote access switch and API key (local port only) |
+| `GET`/`POST /control/take-selection` | Short-phrase take selection settings (local port only) |
 
 After replacing `PROFILE_ID` with a live clone ID and loading the selected
 model, this PowerShell request writes a complete full-quality WAV:
@@ -293,6 +294,52 @@ never include the transcript content.
 - Performance comparisons against other TTS backends depend on hardware and
   workload; this project does not promise a universal speedup.
 
+## Short-phrase take selection (opt-in)
+
+Very short phrases ("Okay.", "Got it.") often come out in a voice that is not
+the clone: with so little text the model picks a delivery, and no seed or
+sampler setting prevents it. Take selection trades latency for the right voice
+on those phrases. It is **off by default**.
+
+When a request asks for it, the server finishes a whole take, checks it against
+the voice's own reference, and sends it if it passes. If it fails, it generates
+another take with a different seed, up to three, and sends the best one.
+
+- **The check** uses the model's own speaker encoder (take against reference)
+  and the take's median pitch against the reference's median pitch (from 7
+  semitones below to 4.5 above). Both are derived from each voice's reference,
+  so nothing is tuned to one voice.
+- **Ask per request:** `"take_selection": true` in the body (or
+  `{"max_takes": 2}`), or the header `X-TTS-Take-Selection: on`. `false` / `off`
+  opts one request out.
+- **Or for every short request:** the Voice Studio switch, or `POST
+  /control/take-selection` with `{"apply_to_all": true}`; for clients that
+  cannot send extra fields. Other settings: `max_takes` (1 to 5), `max_chars`
+  (default 40), `max_added_seconds` (default 2: no new take is started once selection has run that long).
+- **Applies to:** cloned voices, `response_format: "pcm"` (streamed or not),
+  text of at most `max_chars` characters. Everything else is delivered exactly
+  as before and says why in `X-TTS-Take-Selection: skipped-<reason>`
+  (`long-text`, `format`, `pinned-engine`, `not-a-clone`, `calibrating`,
+  `unavailable`).
+- **What it costs:** nothing is sent until a take is finished, so the phrase
+  starts later. Measured on the 1.7B model over six short phrases: first sound
+  about 0.3 s without it; with it, 0.5 to 1.1 s at the median and 0.7 to 1.5 s
+  on average (up to about 3 s), because a third to a half of requests need a
+  second or third take.
+- **What the response says:** `X-TTS-Take-Selection: applied`, `-Takes`,
+  `-Picked`, `-Passed`, `-Similarity`, `-Pitch-Hz`, `-Elapsed-Ms`; `X-TTS-Seed`
+  is the picked take's seed; `X-TTS-Streaming-Mode: buffered-take-selection`.
+  The outcome record and a `take-selection` status event list every take tried.
+- **Seeds:** take 1 uses the request's own seed, so a first take that passes is
+  the audio the request would have produced anyway; later takes use seeds
+  derived from it, so a seeded request is reproducible.
+- **First use of a voice:** the first eligible request for a voice is delivered
+  the normal way (`skipped-calibrating`) while its reference is measured in the
+  background (about one second, kept in memory only). `POST
+  /v1/voices/prepare` does that measurement up front.
+- **Limits:** it does not fix one-word phrases such as "Yes." reliably, and it
+  does nothing about tone differences between full sentences.
+
 ## Remote access (other devices)
 
 By default nothing outside this machine can reach the server. To let an agent
@@ -316,11 +363,30 @@ The remote port answers 503 while remote access is off or has no key, 401
 without a valid key, and 403 for anything outside this list: `POST
 /v1/audio/speech`, `POST /v1/audio/voice-clone`, `GET /v1/audio/outcomes/{id}`,
 `GET /health`, `GET /control/status`, `GET /v1/models`, `GET
-/v1/backend/models`, `GET /v1/voices`, `GET /v1/voices/profiles`, `GET
-/v1/tuning/profiles`, `POST /v1/tuning/resolve`, `POST
+/v1/backend/models`, `GET /v1/voices`, `GET /v1/tuning/profiles`, `POST /v1/tuning/resolve`, `POST
 /v1/backend/models/switch`. Creating, changing, deleting or selecting voices,
 downloading a voice's reference audio, unloading, and every settings route stay
 on the local port, as does Voice Studio.
+
+Limits on the remote port: request bodies up to 16 MB, two speech requests at a
+time (further ones get 429), 32 connections, request line and headers up to
+16 KB. A remote caller can ask for a model to be loaded but cannot replace one
+that is in use, and does not see the server's recent-event list.
+
+**What `0.0.0.0` really opens.** Docker Desktop on Windows installs a firewall
+rule that allows inbound connections to its published ports on Private *and*
+Public networks. Publishing on `0.0.0.0` therefore exposes the port on every
+network the machine joins, including public Wi-Fi. To keep it to trusted
+networks, block it on Public networks (administrator PowerShell):
+`New-NetFirewallRule -DisplayName "Qwen3-TTS remote speech port 8894 (block on
+public networks)" -Direction Inbound -Action Block -Protocol TCP -LocalPort 8894
+-Profile Public`, or publish on one address only (for example the machine's
+Tailscale address).
+
+The keyless local ports accept requests only when the `Host` header names this
+machine (`127.0.0.1`, `localhost`, `host.docker.internal`; add more with
+`AUDIO_CPP_LOCAL_ALLOWED_HOSTS`), which stops a web page from reaching them by
+re-pointing its own hostname at 127.0.0.1.
 
 The port speaks plain HTTP. Over Tailscale the traffic is encrypted by the
 tailnet; on an ordinary home network the key and the audio are not. Browser

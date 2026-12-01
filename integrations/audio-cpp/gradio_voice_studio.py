@@ -970,6 +970,21 @@ def build_app(initial_base_url: str, initial_library_dir: Path) -> gr.Blocks:
                         label="New API key (shown once: copy it now)", value="", interactive=False, show_copy_button=True,
                     )
                     remote_access_status_md = gr.Markdown("", elem_classes=["small"])
+                with gr.Accordion("Short-phrase take selection", open=False):
+                    gr.Markdown(
+                        "Very short phrases (\"Okay.\", \"Got it.\") often come out in a voice that is not the clone. "
+                        "With this on, the server finishes a whole short take, checks its pitch and speaker similarity against "
+                        "the voice's reference, and tries again with another seed when the check fails. "
+                        "**It delays the first sound of those phrases** (roughly 0.3 to 1 second on average), so it is off by default. "
+                        "A client can also ask per request with `take_selection: true`. Applies to PCM speech requests only."
+                    )
+                    take_selection_all = gr.Checkbox(label="Apply to all short speech requests", value=False)
+                    with gr.Row():
+                        take_selection_max_takes = gr.Number(label="Takes to try at most", value=3, precision=0, minimum=1, maximum=5)
+                        take_selection_max_chars = gr.Number(label="Longest text it applies to (characters)", value=40, precision=0, minimum=1, maximum=200)
+                        take_selection_max_added = gr.Number(label="Start no new take after (seconds)", value=2.0, minimum=0, maximum=10)
+                    take_selection_save_btn = gr.Button("Apply take selection settings", variant="secondary")
+                    take_selection_status_md = gr.Markdown("", elem_classes=["small"])
 
         # Global log output
         with gr.Row():
@@ -3963,6 +3978,52 @@ if (typeof Alpine === 'undefined') {
                 text += f"\n\n{warning}"
             return text
 
+        def take_selection_status(document: Dict[str, Any], note: str = "") -> str:
+            status = document.get("take_selection") or {}
+            if not status.get("available", True):
+                headline = f"Take selection is **unavailable** in this image: `{status.get('unavailableReason')}`."
+            elif status.get("apply_to_all"):
+                headline = "Take selection is **on for all short speech requests**."
+            else:
+                headline = "Take selection is **off** unless a request asks for it."
+            lines = [headline, f"Voices measured since the server started: {status.get('calibratedVoices', 0)}."]
+            if note:
+                lines.insert(0, note)
+            return "  \n".join(lines)
+
+        def load_take_selection(base_url: str):
+            try:
+                response = httpx.get(f"{base_url.rstrip('/')}/control/take-selection", timeout=10.0)
+                response.raise_for_status()
+                document = response.json()
+                status = document.get("take_selection") or {}
+                return (
+                    gr.update(value=bool(status.get("apply_to_all"))),
+                    gr.update(value=status.get("max_takes", 3)),
+                    gr.update(value=status.get("max_chars", 40)),
+                    gr.update(value=status.get("max_added_seconds", 2.0)),
+                    take_selection_status(document),
+                )
+            except Exception as exc:
+                return gr.update(), gr.update(), gr.update(), gr.update(), f"Could not load take selection settings: `{exc}`"
+
+        def save_take_selection(base_url: str, apply_to_all: bool, max_takes: float, max_chars: float, max_added: float):
+            payload = {
+                "apply_to_all": bool(apply_to_all),
+                "max_takes": int(max_takes),
+                "max_chars": int(max_chars),
+                "max_added_seconds": float(max_added),
+            }
+            try:
+                response = httpx.post(f"{base_url.rstrip('/')}/control/take-selection", json=payload, timeout=10.0)
+                if response.status_code != 200:
+                    raise gr.Error(str(response.json().get("detail", response.text)))
+                return take_selection_status(response.json(), "Saved.")
+            except gr.Error:
+                raise
+            except Exception as exc:
+                raise gr.Error(f"Could not save take selection settings: {exc}")
+
         def remote_access_status(document: Dict[str, Any], note: str = "") -> str:
             status = document.get("remote_access") or {}
             if status.get("active"):
@@ -4840,6 +4901,16 @@ if (typeof Alpine === 'undefined') {
         export_tuning_btn.click(fn=export_tuning_json, inputs=[base_url_in], outputs=[tuning_json])
         import_tuning_btn.click(fn=import_tuning_json, inputs=[base_url_in, tuning_json], outputs=[tuning_profile_status])
         demo.load(fn=load_remote_access, inputs=[base_url_in], outputs=[remote_access_enabled, remote_access_status_md])
+        demo.load(
+            fn=load_take_selection,
+            inputs=[base_url_in],
+            outputs=[take_selection_all, take_selection_max_takes, take_selection_max_chars, take_selection_max_added, take_selection_status_md],
+        )
+        take_selection_save_btn.click(
+            fn=save_take_selection,
+            inputs=[base_url_in, take_selection_all, take_selection_max_takes, take_selection_max_chars, take_selection_max_added],
+            outputs=[take_selection_status_md],
+        )
         remote_access_save_btn.click(
             fn=save_remote_access,
             inputs=[base_url_in, remote_access_enabled],

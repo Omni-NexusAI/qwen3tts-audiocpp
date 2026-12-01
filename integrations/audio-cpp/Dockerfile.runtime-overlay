@@ -25,11 +25,13 @@ COPY web/hf-realtime-voice/ /opt/voice-studio/
 COPY integrations/audio-cpp/gradio_voice_studio.py /opt/voice-studio/gradio_voice_studio.py
 COPY integrations/audio-cpp/supervisor.py /opt/audio-cpp-supervisor.py
 COPY integrations/audio-cpp/profile_library.py /opt/profile_library.py
+COPY integrations/audio-cpp/take_selection.py /opt/take_selection.py
 COPY integrations/audio-cpp/profile_library.py /opt/voice-studio/profile_library.py
 
 RUN python3 -m py_compile \
         /opt/audio-cpp-supervisor.py \
         /opt/profile_library.py \
+        /opt/take_selection.py \
         /opt/voice-studio/profile_library.py \
         /opt/voice-studio/gradio_voice_studio.py \
         /opt/voice-studio/server.py

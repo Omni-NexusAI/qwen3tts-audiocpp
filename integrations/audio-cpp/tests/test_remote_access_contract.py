@@ -154,7 +154,7 @@ class RemoteAccessContractTests(unittest.TestCase):
             ("POST", "/v1/audio/speech"), ("POST", "/v1/audio/voice-clone"),
             ("GET", "/v1/audio/outcomes/" + "a" * 32), ("GET", "/health"), ("GET", "/control/status"),
             ("GET", "/v1/models"), ("GET", "/v1/backend/models"), ("GET", "/v1/voices"),
-            ("GET", "/v1/voices/profiles"), ("GET", "/v1/tuning/profiles"),
+            ("GET", "/v1/tuning/profiles"),
             ("POST", "/v1/tuning/resolve"), ("POST", "/v1/backend/models/switch"),
         ]
         for method, path in allowed:
@@ -165,7 +165,7 @@ class RemoteAccessContractTests(unittest.TestCase):
         key = self.enable()
         blocked = [
             ("POST", "/v1/voices/profiles"), ("POST", "/v1/voices/profiles/abc"), ("PATCH", "/v1/voices/profiles/abc"),
-            ("DELETE", "/v1/voices/profiles/abc"), ("GET", "/v1/voices/profiles/abc"),
+            ("DELETE", "/v1/voices/profiles/abc"), ("GET", "/v1/voices/profiles/abc"), ("GET", "/v1/voices/profiles"),
             ("POST", "/v1/voices/profiles/abc/select"), ("POST", "/v1/backend/models/unload"),
             ("POST", "/control/switch"), ("GET", "/control/gpu-guard"), ("POST", "/control/gpu-guard"),
             ("GET", "/control/remote-access"), ("POST", "/control/remote-access"),

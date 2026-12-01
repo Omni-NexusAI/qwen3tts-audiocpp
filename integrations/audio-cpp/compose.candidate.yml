@@ -27,6 +27,11 @@ services:
     volumes:
       - audio-cpp-voice-library:/voices
     restart: "no"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     deploy:
       resources:
         reservations:
