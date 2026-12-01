@@ -119,6 +119,7 @@ def mel_filterbank() -> np.ndarray:
 _WINDOW = (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(N_FFT) / N_FFT)).astype(np.float32)
 _FILTERBANK = mel_filterbank()
 MIN_SAMPLES = N_FFT  # shorter clips cannot be padded and framed
+MAX_REFERENCE_SECONDS = 120
 
 
 def log_mel(samples: np.ndarray) -> np.ndarray:
@@ -363,7 +364,12 @@ def wav_to_float_24k(data: bytes) -> np.ndarray:
     """Decode an integer-PCM WAV to mono float samples at 24 kHz (linear resampling, as the engine does)."""
     with wave.open(io.BytesIO(data), "rb") as reader:
         channels, width, rate = reader.getnchannels(), reader.getsampwidth(), reader.getframerate()
-        raw = reader.readframes(reader.getnframes())
+        frames = reader.getnframes()
+        # A header claiming a tiny sample rate would make the resampled clip
+        # thousands of times longer than the file.
+        if not 8000 <= rate <= 192000 or channels < 1 or frames / rate > MAX_REFERENCE_SECONDS:
+            raise ValueError("reference WAV is outside the supported sample rate or length")
+        raw = reader.readframes(frames)
     if width == 1:
         samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
     elif width == 2:

@@ -363,11 +363,30 @@ The remote port answers 503 while remote access is off or has no key, 401
 without a valid key, and 403 for anything outside this list: `POST
 /v1/audio/speech`, `POST /v1/audio/voice-clone`, `GET /v1/audio/outcomes/{id}`,
 `GET /health`, `GET /control/status`, `GET /v1/models`, `GET
-/v1/backend/models`, `GET /v1/voices`, `GET /v1/voices/profiles`, `GET
-/v1/tuning/profiles`, `POST /v1/tuning/resolve`, `POST
+/v1/backend/models`, `GET /v1/voices`, `GET /v1/tuning/profiles`, `POST /v1/tuning/resolve`, `POST
 /v1/backend/models/switch`. Creating, changing, deleting or selecting voices,
 downloading a voice's reference audio, unloading, and every settings route stay
 on the local port, as does Voice Studio.
+
+Limits on the remote port: request bodies up to 16 MB, two speech requests at a
+time (further ones get 429), 32 connections, request line and headers up to
+16 KB. A remote caller can ask for a model to be loaded but cannot replace one
+that is in use, and does not see the server's recent-event list.
+
+**What `0.0.0.0` really opens.** Docker Desktop on Windows installs a firewall
+rule that allows inbound connections to its published ports on Private *and*
+Public networks. Publishing on `0.0.0.0` therefore exposes the port on every
+network the machine joins, including public Wi-Fi. To keep it to trusted
+networks, block it on Public networks (administrator PowerShell):
+`New-NetFirewallRule -DisplayName "Qwen3-TTS remote speech port 8894 (block on
+public networks)" -Direction Inbound -Action Block -Protocol TCP -LocalPort 8894
+-Profile Public`, or publish on one address only (for example the machine's
+Tailscale address).
+
+The keyless local ports accept requests only when the `Host` header names this
+machine (`127.0.0.1`, `localhost`, `host.docker.internal`; add more with
+`AUDIO_CPP_LOCAL_ALLOWED_HOSTS`), which stops a web page from reaching them by
+re-pointing its own hostname at 127.0.0.1.
 
 The port speaks plain HTTP. Over Tailscale the traffic is encrypted by the
 tailnet; on an ordinary home network the key and the audio are not. Browser

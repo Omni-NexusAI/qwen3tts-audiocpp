@@ -105,6 +105,21 @@
   (`lifespan="off"` on the remote one), and a failed remote bind must not stop
   the local port. Compose publishes every port on `127.0.0.1` by default; the
   remote port alone may be opened with `AUDIO_CPP_REMOTE_BIND`.
+- Hardening from the security review of the remote port; keep all of it. The
+  remote listener runs h11 (16 KB cap on the request head; httptools has none),
+  `limit_concurrency`, a short keep-alive and no access log (a refused request's
+  target would otherwise be written whole to an unbounded log). The gate caps
+  request bodies, allows two remote synthesis requests at a time, and marks the
+  request as remote (`REMOTE_REQUEST`): remote callers get no event list and may
+  load a model but not replace one in use. `GET /v1/voices/profiles` is not
+  remote (it carries transcripts and notes of saved voices). `speech()` drops
+  engine-only fields a caller must not set (`voice_ref` is a file path).
+  `POST /control/remote-access` requires `application/json`. The local port and
+  the Voice Studio host check `Host` against `LOCAL_ALLOWED_HOSTS` (DNS
+  rebinding); `host.docker.internal` must stay in it for clients in other
+  containers. Compose bounds the container log. Known and not fixed here:
+  `nvidia-smi` and engine waits still run on the event loop; a connection that
+  never completes a request head is only bounded by the connection limit.
 - Take selection is opt-in and must stay off by default: without a request
   field, header or the server-wide switch, a speech request makes one engine
   call and returns the same bytes and headers as before. `take_selection` is

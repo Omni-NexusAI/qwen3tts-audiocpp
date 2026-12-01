@@ -162,6 +162,13 @@ DEFAULT_VOICE_LIBRARY_DIR = Path(
 ).expanduser()
 
 app = FastAPI(title="s2s-demo")
+# This page is for the machine it runs on.  A web page that re-points its own
+# hostname at 127.0.0.1 (DNS rebinding) sends that hostname in Host and is refused.
+from starlette.middleware.trustedhost import TrustedHostMiddleware  # noqa: E402
+
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]", "host.docker.internal", *[
+    name.strip() for name in os.environ.get("AUDIO_CPP_LOCAL_ALLOWED_HOSTS", "").split(",") if name.strip()
+]])
 
 
 def _read_public_ui_settings() -> dict[str, Any]:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import hashlib
 import hmac
 import io
@@ -110,6 +111,21 @@ REMOTE_ACCESS_SETTINGS_PATH = VOICE_LIBRARY_DIR / "remote_access.json"
 # unless the operator deliberately opens it (AUDIO_CPP_REMOTE_BIND).
 REMOTE_ACCESS_PORT = 8082
 REMOTE_ACCESS_ENV_KEY = os.environ.get("AUDIO_CPP_REMOTE_API_KEY", "").strip()
+# A 60 s reference at 48 kHz is about 7.7 MB as base64; nothing a remote caller
+# may send needs more than this.
+REMOTE_MAX_BODY_BYTES = 16 * 1024 * 1024
+# Remote synthesis requests in flight or queued; further ones get 429 so the
+# remote port cannot build an unbounded queue in front of the owner.
+REMOTE_MAX_SYNTHESIS = 2
+# Names a caller on this machine may use for the keyless local port.  A web page
+# that re-points its own hostname at 127.0.0.1 (DNS rebinding) sends that
+# hostname in Host and is refused.
+LOCAL_ALLOWED_HOSTS = ["127.0.0.1", "localhost", "[::1]", "host.docker.internal", *[
+    name.strip() for name in os.environ.get("AUDIO_CPP_LOCAL_ALLOWED_HOSTS", "").split(",") if name.strip()
+]]
+# True while the current request arrived through the remote listener.
+REMOTE_REQUEST: contextvars.ContextVar[bool] = contextvars.ContextVar("remote_request", default=False)
+remote_synthesis_in_flight = 0
 VOICE_STUDIO_SETTINGS_PATH = VOICE_LIBRARY_DIR / "voice_studio_settings.json"
 TUNING_PROFILES_PATH = VOICE_LIBRARY_DIR / "tts_profiles.json"
 GPU_GUARD_MODES = {"enforced", "custom", "disabled"}
@@ -903,6 +919,11 @@ async def startup() -> None:
 async def shutdown() -> None: _stop_engine(action="supervisor-shutdown")
 
 
+def _visible_events() -> list[dict[str, Any]]:
+    """Recent events describe the owner's local activity; a remote caller does not get them."""
+    return [] if REMOTE_REQUEST.get() else list(EVENTS)
+
+
 @app.get("/health")
 async def health() -> dict[str, Any]:
     _reconcile_engine()
@@ -919,7 +940,7 @@ async def health() -> dict[str, Any]:
                 "last_error": state["lastError"],
                 "last_load_elapsed_s": state["lastLoadElapsedS"],
                 "gpu": state["gpu"],
-                "events": list(EVENTS),
+                "events": _visible_events(),
                 "mem_saver": not NATIVE_INCREMENTAL_PCM_ENABLED,
                 "native_incremental_pcm": NATIVE_INCREMENTAL_PCM_ENABLED,
                 "native_load_warmup": NATIVE_LOAD_WARMUP_ENABLED,
@@ -959,7 +980,7 @@ async def control_status() -> dict[str, Any]:
         "supervisorInstanceId": SUPERVISOR_INSTANCE_ID,
         "singleResident": True,
         "availableModels": list(_models()),
-        "events": list(EVENTS),
+        "events": _visible_events(),
         "gpu_guard": dict(gpu_guard_settings),
         "enforced_gpu_policy": _enforced_gpu_policy(),
         "remoteAccess": _remote_access_status(),
@@ -1035,7 +1056,6 @@ REMOTE_ALLOWED_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("GET", r"/v1/models"),
         ("GET", r"/v1/backend/models"),
         ("GET", r"/v1/voices"),
-        ("GET", r"/v1/voices/profiles"),
         ("GET", r"/v1/tuning/profiles"),
         ("POST", r"/v1/tuning/resolve"),
         ("POST", r"/v1/backend/models/switch"),
@@ -1149,7 +1169,14 @@ async def control_remote_access() -> dict[str, Any]:
 
 
 @app.post("/control/remote-access")
-async def control_remote_access_update(payload: dict[str, Any]) -> JSONResponse:
+async def control_remote_access_update(request: Request) -> JSONResponse:
+    # A cross-site form or no-cors fetch cannot send application/json without a
+    # preflight, so requiring it keeps a web page from flipping this switch.
+    if "application/json" not in str(request.headers.get("content-type") or "").lower():
+        raise HTTPException(status_code=415, detail="Send the settings as application/json.")
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="Remote access settings must be a JSON object.")
     return JSONResponse(_update_remote_access(payload), headers={"Cache-Control": "no-store"})
 
 
@@ -1192,7 +1219,39 @@ class RemoteAccessGate:
         if not any(method == allowed and pattern.fullmatch(path) for allowed, pattern in REMOTE_ALLOWED_ROUTES):
             await refuse(403, "This route is not available remotely.")
             return
-        await self.inner(scope, receive, send)
+        declared = 0
+        for name, value in scope.get("headers") or []:
+            if name == b"content-length" and value.isdigit():
+                declared = int(value)
+        if declared > REMOTE_MAX_BODY_BYTES:
+            await refuse(413, "Request body is too large.")
+            return
+        received = 0
+
+        async def bounded_receive() -> Any:
+            # Chunked bodies declare no length, so count what actually arrives.
+            nonlocal received
+            message = await receive()
+            if message.get("type") == "http.request":
+                received += len(message.get("body") or b"")
+                if received > REMOTE_MAX_BODY_BYTES:
+                    return {"type": "http.disconnect"}
+            return message
+
+        global remote_synthesis_in_flight
+        synthesis = method == "POST" and path in {"/v1/audio/speech", "/v1/audio/voice-clone"}
+        if synthesis and remote_synthesis_in_flight >= REMOTE_MAX_SYNTHESIS:
+            await refuse(429, "Too many remote speech requests at once.", {"Retry-After": "1"})
+            return
+        marker = REMOTE_REQUEST.set(True)
+        if synthesis:
+            remote_synthesis_in_flight += 1
+        try:
+            await self.inner(scope, bounded_receive, send)
+        finally:
+            if synthesis:
+                remote_synthesis_in_flight -= 1
+            REMOTE_REQUEST.reset(marker)
 
 
 @app.get("/v1/models")
@@ -1654,7 +1713,7 @@ async def backend_models() -> dict[str, Any]:
             "sample_format": "pcm_s16le",
             "tts_mode": "native-incremental-pcm" if NATIVE_INCREMENTAL_PCM_ENABLED else "offline-buffered",
         },
-        "events": list(EVENTS),
+        "events": _visible_events(),
         "last_action": state["lastAction"],
         "engineEpoch": int(state.get("engineEpoch") or 0),
         "supervisorInstanceId": SUPERVISOR_INSTANCE_ID,
@@ -1664,7 +1723,11 @@ async def backend_models() -> dict[str, Any]:
 
 @app.post("/v1/backend/models/switch")
 async def backend_switch(payload: dict[str, str]) -> dict[str, Any]:
-    return await switch_model(str(payload.get("model_key") or ""))
+    model_id = str(payload.get("model_key") or "")
+    if REMOTE_REQUEST.get() and model_id != state.get("activeModel") and state.get("state") in {"loaded", "loading", "warming"}:
+        # A remote caller may ask for a model to be loaded, not evict the one in use.
+        raise HTTPException(status_code=409, detail="Another model is in use on this server; it can only be switched locally.")
+    return await switch_model(model_id)
 
 
 @app.post("/v1/backend/models/unload")
@@ -1673,7 +1736,7 @@ async def backend_unload() -> dict[str, Any]:
         async with generation_lock:
             _stop_engine(action="explicit-unload")
             state.update(state="unloaded", reason="Model released by Voice Studio.", lastError=None)
-        return {"current": state["activeModel"], "state": "unloaded", "loaded_models": [], "singleResident": True, "events": list(EVENTS)}
+        return {"current": state["activeModel"], "state": "unloaded", "loaded_models": [], "singleResident": True, "events": _visible_events()}
 
 
 def _apply_clone_profile(payload: dict[str, Any]) -> None:
@@ -2297,6 +2360,7 @@ TAKE_CALIBRATION_CAPACITY = 8
 TAKE_ENCODERS: dict[str, Any] = {}
 TAKE_CALIBRATIONS: OrderedDict[str, Any] = OrderedDict()
 TAKE_CALIBRATION_TASKS: dict[str, "asyncio.Task[Any]"] = {}
+TAKE_CALIBRATION_MAX_SECONDS = 30
 
 
 def _default_take_selection_settings() -> dict[str, Any]:
@@ -2430,6 +2494,8 @@ def _build_take_calibration(model_id: str, reference_b64: str) -> tuple[Any, Any
         TAKE_ENCODERS.clear()  # one resident model, one encoder
         TAKE_ENCODERS[model_id] = encoder
     samples = take_selection.wav_to_float_24k(base64.b64decode(reference_b64))
+    # The first half minute says all there is to say about a voice, and bounds the work.
+    samples = samples[: TAKE_CALIBRATION_MAX_SECONDS * take_selection.SAMPLE_RATE]
     return encoder, take_selection.calibrate(encoder, samples)
 
 
@@ -2447,6 +2513,10 @@ async def _take_calibration(payload: dict[str, Any], model_id: str, *, wait: boo
         TAKE_CALIBRATIONS.move_to_end(key)
         return cached
     task = TAKE_CALIBRATION_TASKS.get(key)
+    if task is None and TAKE_CALIBRATION_TASKS and not wait:
+        # One measurement at a time: a stream of new references must not start a
+        # pile of CPU jobs beside the engine.
+        return None
     if task is None:
         async def build() -> tuple[Any, Any]:
             try:
@@ -2564,9 +2634,25 @@ async def _take_selected_response(payload: dict[str, Any], model_id: str, reques
     return Response(content=chosen["pcm"], media_type="audio/pcm", headers=headers)
 
 
+ENGINE_ONLY_FIELDS = ("voice_ref", "reference_text", "max_tokens", "max_steps", "num_inference_steps")
+
+
+def _drop_engine_only_fields(payload: dict[str, Any]) -> None:
+    """Remove fields only the supervisor may send to the engine.
+
+    ``voice_ref`` is a file path the engine opens; the supervisor sets it to its
+    own temporary reference file.  Taken from a caller it would let any request
+    name a file inside the container.
+    """
+    if isinstance(payload, dict):
+        for key in ENGINE_ONLY_FIELDS:
+            payload.pop(key, None)
+
+
 @app.post("/v1/audio/speech")
 async def speech(request: Request) -> Response:
     payload = await request.json()
+    _drop_engine_only_fields(payload)
     take_plan = _take_selection_request(payload, request)
     payload.setdefault("response_format", "wav")
     payload.setdefault("stream", False)
@@ -4008,11 +4094,21 @@ async def _serve() -> None:
     """Serve the local port and, beside it, the gated remote port."""
     import uvicorn
 
-    local = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=8080))
+    from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+    local = uvicorn.Server(uvicorn.Config(
+        TrustedHostMiddleware(app, allowed_hosts=LOCAL_ALLOWED_HOSTS), host="0.0.0.0", port=8080,
+    ))
     # The same app, so startup and shutdown hooks must run once: only the local
-    # server drives the lifespan.
+    # server drives the lifespan.  The remote listener faces other devices, so it
+    # is bounded: h11 caps the request line and headers at 16 KB (httptools, the
+    # default when installed, does not), excess connections get 503 instead of
+    # piling up in the loop the local port shares, and refusals are not written
+    # to the access log, where a long request target per line could fill the disk.
     remote = uvicorn.Server(uvicorn.Config(
         RemoteAccessGate(app), host="0.0.0.0", port=REMOTE_ACCESS_PORT, lifespan="off",
+        http="h11", h11_max_incomplete_event_size=16384, limit_concurrency=32, backlog=64,
+        timeout_keep_alive=5, timeout_graceful_shutdown=5, access_log=False,
     ))
 
     async def serve_remote() -> None:
